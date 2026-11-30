@@ -4,7 +4,7 @@ description: "澄清无法从现有证据推导且会改变交付的关键决策
 license: MIT
 compatibility: universal
 metadata:
-  version: 1.7.16
+  version: 1.7.17
 ---
 
 # 需求定界
@@ -32,7 +32,7 @@ metadata:
 ## 后续路由
 
 - 用户只需要方案、比较或问题清单时，交付定界结论后停止。
-- 已获实施授权时继续执行；未分析的共享行为或契约影响才需要 `change-impact-analysis`，根因未明才需要 `systematic-debugging`，需要行为回归保护才使用 `test-driven-change`。文件数量不作为触发依据。
+- 已获实施授权时继续执行。澄清中发现范围外的问题，先提醒用户，等用户明确同意修改该项后再纳入实施，其余已明确的工作照常推进。未分析的共享行为或契约影响才需要 `change-impact-analysis`，根因未明才需要 `systematic-debugging`，需要行为回归保护才使用 `test-driven-change`。文件数量不作为触发依据。
 
 由入口调用时返回结论和剩余缺口，由入口安排下一阶段；独立使用时在当前授权内推进，专项不可用时采用本 Skill 的最小流程，不为路由加载整套规则。
 
