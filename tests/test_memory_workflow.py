@@ -199,7 +199,8 @@ class MemoryWorkflowTest(unittest.TestCase):
         promoted = self.result("upsert-lesson", "--key", "export.offset.loss", *self.lesson_args())
         self.assertEqual(promoted["action"], "created")
         self.assertEqual(self.observe("task-c")["lesson_id"], promoted["id"])
-        updated = self.result("upsert-lesson", "--key", "export.offset.loss", *self.lesson_args("Keep original timezone"))
+        updated = self.result("upsert-lesson", "--id", promoted["id"], "--key", "export.offset.loss",
+                              *self.lesson_args("Keep original timezone"))
         self.assertEqual(updated["id"], promoted["id"])
         self.assertEqual(updated["action"], "updated")
         text = (self.records / "lessons.md").read_text()
@@ -298,6 +299,20 @@ class MemoryWorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(path.read_bytes(), original)
 
+    def test_multiline_replay_preserves_crlf_and_unrelated_notes(self):
+        args = self.lesson_args("1. Preserve offset.\n2. Verify export.")
+        created = self.result("upsert-lesson", "--explicit", *args)
+        path = self.records / "lessons.md"
+        original = (path.read_text() + "\n- 补充笔记：Keep this note.\n").replace("\n", "\r\n").encode()
+        path.write_bytes(original)
+        replay = self.result("upsert-lesson", "--id", created["id"], "--explicit", *args)
+        self.assertFalse(replay["changed"])
+        self.assertEqual(path.read_bytes(), original)
+        conflicting = self.run_cli("upsert-lesson", "--id", created["id"], "--explicit",
+                                   *self.lesson_args("1. Preserve offset.\n2. Replace this step."))
+        self.assertNotEqual(conflicting.returncode, 0)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_upsert_multiline_field_roundtrips_with_notes_and_following_record(self):
         resolution = "```md\n## Example\n- 原因：example\n```"
         note = "补充笔记：保留上游兼容。\n\n- 补充做法：Keep this independent note."
@@ -354,6 +369,19 @@ class MemoryWorkflowTest(unittest.TestCase):
         explicit = self.result("upsert-lesson", "--explicit", *self.lesson_args())
         self.assertEqual(explicit["action"], "created")
         self.assertEqual(state.read_text(), "invalid JSON")
+
+    def test_exact_archived_title_outranks_active_partial_titles_after_capacity_cleanup(self):
+        path = self.records / "lessons.md"
+        path.write_text("".join(self.lesson(f"退款流程{i}").replace("use_count=0", "use_count=1")
+                                for i in range(99)))
+        args = list(self.lesson_args())
+        args[1] = "退款"
+        created = self.result("upsert-lesson", "--explicit", *args)
+        found = self.result("context", "--query", "退款", "--lesson-limit", "1")
+        self.assertTrue(found["searched_archive"])
+        self.assertEqual(found["lessons"][0]["id"], created["id"])
+        self.assertTrue(found["lessons"][0]["archived"])
+        self.assertFalse(self.result("context", "--query", "退款流程0")["searched_archive"])
 
     def test_context_ranks_relevant_terms_without_loading_unrelated_pinned_rules(self):
         unrelated = "".join(self.lesson(f"profile{i}", "profile only", pinned=True).replace("refund module", "profile module") for i in range(12))
@@ -482,17 +510,21 @@ class MemoryWorkflowTest(unittest.TestCase):
             if path.name == ".observations.json":
                 raise OSError("injected link write failure")
             return write(path, content, **kwargs)
+        lesson = self.lesson_args("### Steps\n1. Preserve offset.\n2. Verify the exported value.")
         arguments = [str(SCRIPT), "--project-root", str(self.root), "--today", "2026-11-04",
-                     "upsert-lesson", "--key", "export.offset.loss", *self.lesson_args()]
+                     "upsert-lesson", "--key", "export.offset.loss", *lesson]
         with mock.patch.object(sys, "argv", arguments), mock.patch.object(module, "atomic_write", fail_link), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 module.main()
         original = (self.records / "lessons.md").read_text()
-        retried = self.result("upsert-lesson", "--key", "export.offset.loss", *self.lesson_args())
+        retried = self.result("upsert-lesson", "--key", "export.offset.loss", *lesson)
         self.assertEqual(retried["action"], "updated")
         self.assertIn("id=" + retried["id"], original)
         self.assertEqual((self.records / "lessons.md").read_text().count("aitasks:lesson"), 1)
+        self.assertEqual((self.records / "lessons.md").read_text(), original)
+        observed = self.result("find-observations", "--query", "export")["observations"][0]
+        self.assertEqual((observed["decision"], observed["lesson_id"]), ("recorded", retried["id"]))
 
 
 if __name__ == "__main__":

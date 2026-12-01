@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check or regenerate independent query tools from the maintenance Skill's source."""
+"""Check or regenerate shared query resources and standalone license notices."""
 from __future__ import annotations
 
 import argparse
@@ -12,13 +12,17 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CONSUMERS = ('ai-engineering-collaboration', 'code-review', 'systematic-debugging', 'change-impact-analysis')
-RESOURCES = ('scripts/query_aitasks.py', 'assets/search-aliases.json')
+RESOURCES = ('scripts/query_aitasks.py', 'assets/search-aliases.json', 'references/query-fallback.md')
 
 
-def query_tool_copies(root: Path) -> dict[Path, Path]:
+def package_resource_copies(root: Path) -> dict[Path, Path]:
     owner = root / 'skills/aitasks-maintenance'
-    return {root / 'skills' / name / resource: owner / resource
-            for name in CONSUMERS if (root / 'skills' / name).is_dir() for resource in RESOURCES}
+    copies = {skill / 'LICENSE': root / 'LICENSE' for skill in (root / 'skills').iterdir() if skill.is_dir()}
+    for name in CONSUMERS:
+        consumer = root / 'skills' / name
+        if consumer.is_dir():
+            copies.update({consumer / resource: owner / resource for resource in RESOURCES})
+    return copies
 
 
 def check_query_tools(root: Path) -> list[str]:
@@ -27,7 +31,7 @@ def check_query_tools(root: Path) -> list[str]:
     if not (root / 'skills/aitasks-maintenance').is_dir():
         return []
     errors = []
-    for target, source in query_tool_copies(root).items():
+    for target, source in package_resource_copies(root).items():
         try:
             if source.is_symlink() or target.is_symlink() or not source.is_file() or not target.is_file():
                 raise ValueError('expected regular source and generated files')
@@ -40,11 +44,11 @@ def check_query_tools(root: Path) -> list[str]:
 
 
 def sync_query_tools(root: Path) -> None:
-    copies = query_tool_copies(root)
+    copies = package_resource_copies(root)
     sources = {}
     for source in set(copies.values()):
         if source.is_symlink() or not source.is_file():
-            raise ValueError(f'Expected a regular query source: {source}')
+            raise ValueError(f'Expected a regular distribution source: {source}')
         sources[source] = (source.read_bytes(), stat.S_IMODE(source.stat().st_mode))
     # Refuse redirected generated paths before writing any resource.
     for target in copies:
@@ -89,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1
-    print('Independent query tools match their authoritative source')
+    print('Standalone licenses and query resources match their sources')
     return 0
 
 

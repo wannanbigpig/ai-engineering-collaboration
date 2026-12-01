@@ -121,7 +121,9 @@ class NpxInstallationTest(unittest.TestCase):
         self.assertEqual(rows["code-review"]["sourceType"], "local")
         self.assertEqual(Path(rows["code-review"]["path"]).resolve(), installed)
         self.assertRegex(self.lock()["code-review"]["computedHash"], r"^[0-9a-f]{64}$")
-        for name in ("SKILL.md", "scripts/query_aitasks.py", "assets/search-aliases.json"):
+        self.assertEqual((installed / "LICENSE").read_bytes(), (SKILLS.parent / "LICENSE").read_bytes())
+        for name in ("SKILL.md", "scripts/query_aitasks.py", "assets/search-aliases.json",
+                     "references/query-fallback.md"):
             self.assertEqual((installed / name).read_bytes(), (SKILLS / "code-review" / name).read_bytes())
         records = self.project / ".aitasks"
         records.mkdir()

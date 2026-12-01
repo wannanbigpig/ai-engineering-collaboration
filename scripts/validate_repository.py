@@ -225,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--offline", action="store_true", help="Skip the external Agent Skills validator; report this gap explicitly.")
     parser.add_argument("--tests", action="store_true", help="Also run the repository's full unit tests.")
+    parser.add_argument("--diff-base", metavar="REV", help="Also check committed whitespace from REV to HEAD.")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
@@ -245,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
                         for skill in skills)
     commands.append(["git", "diff", "--check"])
     commands.append(["git", "diff", "--cached", "--check"])
+    if args.diff_base:
+        commands.append(["git", "diff", "--check", "--end-of-options", args.diff_base, "HEAD", "--"])
     if args.tests:
         commands.append([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
     for command in commands:

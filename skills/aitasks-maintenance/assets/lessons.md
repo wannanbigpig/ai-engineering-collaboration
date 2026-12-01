@@ -1,5 +1,5 @@
 <!-- 使用前替换全部双花括号占位符；不得保留未填写占位符。 -->
-<!-- aitasks:lesson id={{UUID4_HEX}} created_at={{YYYY-MM-DD}} last_used_at=- use_count=0 pinned=false -->
+<!-- aitasks:lesson id={{UUID4_HEX}} created_at={{YYYY-MM-DD}} status=active last_used_at=- use_count=0 pinned=false -->
 ## {{经验标题}}
 
 - 场景：{{经验出现的上下文。}}

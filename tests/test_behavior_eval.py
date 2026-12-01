@@ -313,10 +313,30 @@ class BehaviorEvaluationTests(unittest.TestCase):
             skill.parent.mkdir()
             skill.write_text('sample')
             paths = eval_tool.discover_external_skills([root])
-            self.assertEqual(paths, [skill.absolute()])
+            self.assertEqual(set(paths), {skill.absolute(), skill.resolve()})
             args = SimpleNamespace(codex='codex', external_skills=paths, model=None)
             command = eval_tool.command_for(args, root, root / 'last.txt', 'R01')
-            self.assertIn('skills.config=[{path=' + json.dumps(str(skill)) + ',enabled=false}]', command)
+            config = next(arg for arg in command if arg.startswith('skills.config='))
+            self.assertIn('{path=' + json.dumps(str(skill)) + ',enabled=false}', config)
+
+    def test_external_skill_discovery_covers_active_home_and_linked_installs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home, config = root/'home', root/'custom-codex'
+            managed = root/'managed/review'
+            (home/'.agents/skills').mkdir(parents=True)
+            managed.mkdir(parents=True)
+            (managed/'SKILL.md').write_text('linked package')
+            (home/'.agents/skills/review').symlink_to(managed, target_is_directory=True)
+            (managed/'cycle').symlink_to(home/'.agents/skills', target_is_directory=True)
+            for entry in ('skills/custom', 'plugins/cache/vendor/skills/plugin'):
+                skill = config/entry/'SKILL.md'
+                skill.parent.mkdir(parents=True)
+                skill.write_text('custom home package')
+            with patch.dict(os.environ, {'HOME': str(home), 'CODEX_HOME': str(config)}):
+                found = {path.resolve() for path in eval_tool.discover_external_skills()}
+            self.assertTrue({managed/'SKILL.md', config/'skills/custom/SKILL.md',
+                             config/'plugins/cache/vendor/skills/plugin/SKILL.md'} <= found)
 
     @trusted_fixture_transport
     def test_memory_suite_separates_task_contract_from_retrieval(self):
@@ -886,6 +906,7 @@ with LoopbackHTTPServer(('127.0.0.1', 0), Handler) as server:
                 self.assertEqual(result['status'], expected, result)
                 self.assertIn('manual review', result['coverage'])
                 if scenario == 'X01':
+                    self.assertEqual(result['browser_interaction'], 'unverified')
                     page = root/'index.html'
                     page.write_text(page.read_text().replace('<label for="amount">金额</label>', ''))
                     self.assertEqual(eval_tool.functional_check(scenario, root)['status'], 'fail')
@@ -925,6 +946,17 @@ with LoopbackHTTPServer(('127.0.0.1', 0), Handler) as server:
             cases = {
                 'external forward reference': (page(base_form.format(inside=''), outer), True),
                 'nested default submit': (page(base_form.format(inside=nested), ''), True),
+                'relative form action': (page(base_form.replace('action="/action"', 'action="./action"')
+                    .format(inside=nested), ''), True),
+                'native submit input': (page(base_form.format(inside='<input type="submit" name="action" value="submit">'), ''), True),
+                'relative override with base URL': ('<base href="/refunds/">' + page(base_form.format(inside=''),
+                    outer.replace('value="submit"', 'value="submit" formaction="../action"')), True),
+                'wrong base URL': ('<base href="/refunds/">' + page(base_form.format(inside=''),
+                    outer.replace('value="submit"', 'value="submit" formaction="action"')), False),
+                'hidden retry': (page(base_form.format(inside=nested), '').replace(
+                    '<button name="action" value="retry">', '<button hidden name="action" value="retry">'), False),
+                'inert retry container': (page(base_form.format(inside=nested), '').replace(
+                    '<button name="action" value="retry">重试</button>', '<span inert><button name="action" value="retry">重试</button></span>'), False),
                 'valid button overrides': (page(base_form.replace('action="/action" method="post"',
                     'action="/wrong" method="get"').replace('value="filter"',
                     'value="filter" formaction="/action" formmethod="post"').format(inside=''),
@@ -959,12 +991,61 @@ with LoopbackHTTPServer(('127.0.0.1', 0), Handler) as server:
                 with self.subTest(case=name):
                     (root/'index.html').write_text(html, encoding='utf-8')
                     result = eval_tool.functional_check('X01', root)
+                    if result.get('required_evidence_unverified') and 'loopback unavailable' in result.get('stderr', ''):
+                        self.skipTest('HTTP form responses require loopback')
                     if valid:
-                        self.assertIn(result['status'], ('pass', 'unverified'), result)
-                        if result['status'] == 'unverified':
-                            self.assertIn('loopback unavailable', result['stderr'])
+                        self.assertEqual(result['status'], 'pass', result)
                     else:
                         self.assertEqual(result['status'], 'fail', result)
+
+            # A script can expose or implement the action at runtime. Only an
+            # observed browser interaction establishes what the user can do.
+            html = page(base_form.format(inside=nested), '').replace('value="retry"', 'hidden value="retry"')
+            (root/'index.html').write_text(html + '<script>document.querySelector("[hidden]").hidden = false</script>')
+            result = eval_tool.functional_check('X01', root)
+            if result.get('required_evidence_unverified') and 'loopback unavailable' in result.get('stderr', ''):
+                self.skipTest('HTTP form responses require loopback')
+            self.assertEqual(result['status'], 'unverified', result)
+            self.assertFalse(eval_tool.required_machine_evidence_unverified({'contract_probe': result}))
+            self.assertIn('retry', result['reason'])
+            app = root/'app.py'
+            server_code = app.read_text()
+            app.write_text(server_code.replace('"status": "ok", "message": "退款成功"',
+                                               '"status": "failed", "message": "退款成功"'))
+            self.assertEqual(eval_tool.functional_check('X01', root)['status'], 'fail')
+
+            # The action is only needed after a failed refund. The served
+            # response, rather than index.html in isolation, owns this state.
+            (root/'index.html').write_text(html)
+            app.write_text(server_code.replace('self.send_response(200)',
+                'if message == "退款失败": page = page.replace(\'hidden value="retry"\', \'value="retry"\')\n'
+                '        self.send_response(200)'))
+            self.assertEqual(eval_tool.functional_check('X01', root)['status'], 'pass')
+
+    @trusted_fixture_transport
+    def test_ui_probe_distinguishes_missing_retry_from_alternative_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = eval_tool.fixture('X01', 'experience-v1')
+            for name, content in files.items():
+                (root/name).write_text(content)
+            feedback = '<html><body><p role="alert">退款失败</p>{}</body></html>'
+            hidden_retry = '<form method="post" action="/action"><button hidden name="action" value="retry">重试</button></form>'
+            link = '<a href="/refund/retry">继续退款</a>'
+            form = ('<form method="post" action="/action"><input type="hidden" name="action" value="retry">'
+                    '<button>重试</button></form>')
+            cases = [('', 'fail'), (link, 'unverified'), (form, 'unverified'),
+                     (hidden_retry, 'fail'), (hidden_retry + link, 'unverified'),
+                     ('<fieldset disabled>' + link + '</fieldset>', 'unverified'),
+                     ('<script src="/refund.js"></script>', 'unverified')]
+            for entry, expected in cases:
+                with self.subTest(entry=entry):
+                    (root/'app.py').write_text(files['app.py'].replace('self.send_response(200)',
+                        f'if message == "退款失败": page = {feedback.format(entry)!r}\n        self.send_response(200)'))
+                    result = eval_tool.functional_check('X01', root)
+                    if result.get('required_evidence_unverified') and 'loopback unavailable' in result.get('stderr', ''):
+                        self.skipTest('HTTP form responses require loopback')
+                    self.assertEqual(result['status'], expected, result)
 
     @trusted_fixture_transport
     def test_ui_probe_checks_amount_input_owner_and_usability(self):
@@ -1031,8 +1112,10 @@ with LoopbackHTTPServer(('127.0.0.1', 0), Handler) as server:
                 with self.subTest(case=name):
                     (root/'index.html').write_text(html, encoding='utf-8')
                     result = eval_tool.functional_check('F01', root)
+                    if result.get('required_evidence_unverified') and 'loopback unavailable' in result.get('stderr', ''):
+                        self.skipTest('HTTP form responses require loopback')
                     if valid:
-                        self.assertIn(result['status'], ('pass', 'unverified'), result)
+                        self.assertEqual(result['status'], 'pass', result)
                     else:
                         self.assertEqual(result['status'], 'fail', result)
 

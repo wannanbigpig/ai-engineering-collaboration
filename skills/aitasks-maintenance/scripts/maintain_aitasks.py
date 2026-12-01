@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import sys
 import tempfile
@@ -312,6 +313,7 @@ def prepare_archive_content(
     records: list[Record],
     today: date,
     existing_records: dict[str, str] | None = None,
+    finish_source: tuple[str, str] | None = None,
 ) -> str | None:
     """Build archive content, rejecting ambiguous IDs before any file is removed."""
     seen = (
@@ -337,8 +339,13 @@ def prepare_archive_content(
     if not to_append:
         return None
     source = source_path.name
+    # A completion and its trim are separate writes. Keep the pre-edit
+    # fingerprint in the same atomic append as the finished record.
+    proof = ""
+    if finish_source and any(record.stable_id == finish_source[0] for record in to_append):
+        proof = f" finish_before={finish_source[1]}"
     addition = (
-        f"<!-- archived_at={today.isoformat()} source={source} -->\n\n"
+        f"<!-- archived_at={today.isoformat()} source={source}{proof} -->\n\n"
         + "".join(record.render() for record in to_append).lstrip("\r\n")
     )
     if not addition.endswith("\n"):
@@ -356,6 +363,7 @@ def prepare_cleanup_writes(
     todo_file: RecordFile,
     plan: CleanupPlan,
     archive_overrides: dict[Path, str] | None = None,
+    finish_source: tuple[str, str] | None = None,
 ) -> list[tuple[Path, str]]:
     """Build every file --apply would write, in commit order.
 
@@ -409,6 +417,7 @@ def prepare_cleanup_writes(
             plan.todos,
             today,
             collect_archive_records(archive_dir, "todo"),
+            finish_source,
         )
         if content is not None:
             archive_writes.append((archive_path, content))
@@ -457,7 +466,7 @@ def commit_writes(writes: list[tuple[Path, str]]) -> None:
         ) from error
 
 
-def report_commit_error(error: CommitError) -> int:
+def report_commit_error(error: CommitError, command: str = "cleanup", todo_id: str | None = None) -> int:
     print(
         "ERROR: cleanup failed partway through; the .maintenance.json state "
         "file was NOT updated.",
@@ -478,11 +487,14 @@ def report_commit_error(error: CommitError) -> int:
             file=sys.stderr,
         )
     print(f"  Cause: {error.error}", file=sys.stderr)
-    print(
-        "  Recovery: rerun `cleanup --apply`; records already archived are "
-        "skipped only when their ID and content still match.",
-        file=sys.stderr,
-    )
+    if todo_id is not None:
+        print(f"  Recovery: rerun `finish-todo --id {shlex.quote(todo_id)}` with the original completion inputs.",
+              file=sys.stderr)
+    elif command == "upsert-lesson":
+        print(f"  Recovery: rerun `{command}` with the same selector and inputs.", file=sys.stderr)
+    else:
+        print("  Recovery: rerun `cleanup --apply`; records already archived are "
+              "skipped only when their ID and content still match.", file=sys.stderr)
     return 1
 
 
@@ -743,7 +755,8 @@ def command_status(args: argparse.Namespace) -> int:
 
 
 def write_record_change(args: argparse.Namespace, path: Path, content: str,
-                        extra_writes: list[tuple[Path, str]] | None = None) -> bool:
+                        extra_writes: list[tuple[Path, str]] | None = None, *,
+                        finish_source: tuple[str, str] | None = None) -> bool:
     """Called under the maintenance lock; preflight records and archives before writing."""
     if not getattr(args, "maintain", False):
         changed = not path.exists() or read_markdown(path) != content
@@ -763,7 +776,8 @@ def write_record_change(args: argparse.Namespace, path: Path, content: str,
     try:
         writes = prepare_cleanup_writes(today, archive_dir, lesson_path, todo_path, state_path,
                                         lesson_file, todo_file, plan,
-                                        {path: content} if path.parent == archive_dir else None) if plan.due_reasons else []
+                                        {path: content} if path.parent == archive_dir else None,
+                                        finish_source) if plan.due_reasons else []
     except (ArchiveConflictError, OSError, UnicodeError) as error:
         raise SystemExit(f"record update aborted before writing: {error}") from error
     if not any(target == path for target, _ in writes):
@@ -776,7 +790,7 @@ def write_record_change(args: argparse.Namespace, path: Path, content: str,
     try:
         commit_writes(writes)
     except CommitError as error:
-        raise SystemExit(report_commit_error(error)) from error
+        raise SystemExit(report_commit_error(error, args.command, finish_source[0] if finish_source else None)) from error
     if not getattr(args, "quiet", False) and not getattr(args, "json_output", False):
         print_plan(plan, lesson_file, todo_file)
         if plan.due_reasons:
@@ -972,8 +986,8 @@ def load_record_template(kind: str) -> str:
     fields = list(FIELD_PATTERN.finditer(markers[0].group("fields")))
     names = [field.group("key") for field in fields]
     values = {field.group("key"): field.group("value") for field in fields}
-    required = {"id": "{{UUID4_HEX}}", "created_at": "{{YYYY-MM-DD}}"}
-    required.update({"status": "active", "completed_at": "-"} if kind == "todo" else
+    required = {"id": "{{UUID4_HEX}}", "created_at": "{{YYYY-MM-DD}}", "status": "active"}
+    required.update({"completed_at": "-"} if kind == "todo" else
                     {"last_used_at": "-", "use_count": "0", "pinned": "false"})
     headings = [heading for heading in unfenced_matches(template, HEADING_PATTERN)
                 if heading.start() > markers[0].end()]
@@ -985,7 +999,8 @@ def load_record_template(kind: str) -> str:
     return template
 
 
-def render_record_template(template: str, kind: str, replacements: dict[str, str], pinned: bool) -> str:
+def render_record_template(template: str, kind: str, replacements: dict[str, str], pinned: bool,
+                           evidence: str = "") -> str:
     """Replace template tokens once; never interpret tokens in user input."""
     marker = record_markers(template, kind)[0]
     if kind == "lesson" and pinned:
@@ -1002,7 +1017,11 @@ def render_record_template(template: str, kind: str, replacements: dict[str, str
         return "\n\n" + value if kind == "lesson" and "\n" in value and prefix.strip() else value
 
     rendered = re.sub(r"\{\{[^{}\r\n]+\}\}", replace, template)
-    return rendered if rendered.endswith("\n") else rendered + "\n"
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    if evidence:
+        rendered += "\n- 依据：" + evidence + "\n"
+    return rendered
 
 
 def nest_todo_headings(value: str) -> str:
@@ -1028,12 +1047,18 @@ def command_add_record(args: argparse.Namespace) -> int:
     if kind == "todo":
         goal = nest_todo_headings(validate_new_record_field(args.goal, "goal"))
         verify = nest_todo_headings(validate_new_record_field(args.verify, "verify"))
+        replacements = {"{{任务标题}}": title, "{{要达成的结果及受影响范围。}}": goal,
+                        "{{计划的必要验证；完成后写入实际结果。}}": verify}
     else:
         context = validate_new_record_field(args.context, "context")
         problem = validate_new_record_field(args.problem, "problem")
         cause = validate_new_record_field(args.cause, "cause")
         resolution = validate_new_record_field(args.resolution, "resolution")
         scope = validate_new_record_field(args.scope, "scope")
+        replacements = {"{{经验标题}}": title, "{{经验出现的上下文。}}": context,
+                        "{{需要避免或解决的问题。}}": problem,
+                        "{{经证实的原因；尚未确认则写“未确认”，不要猜测。}}": cause,
+                        "{{可直接执行的处理方法。}}": resolution, "{{适用的项目、模块或条件。}}": scope}
 
     template = load_record_template(kind)
     today = resolve_today(args.today).isoformat()
@@ -1046,6 +1071,8 @@ def command_add_record(args: argparse.Namespace) -> int:
             raise SystemExit(f"expected a regular file or no path at: {path}")
         existing_file = load_record_file(path, kind)
         extra_writes = []
+        evidence = ""
+        replacements["{{YYYY-MM-DD}}"] = today
         if getattr(args, "upsert", False):
             key = short_field(args.key, "key", 200).casefold() if args.key else None
             observation_path, observations = (load_observations(args.project_root) if key else
@@ -1079,12 +1106,19 @@ def command_add_record(args: argparse.Namespace) -> int:
             if key:
                 row = observation or {"key": key, "tasks": [], "evidence": "", "lesson_id": None}
                 observations["observations"][signature] = row
+                evidence = row["evidence"]
             if selected is not None:
-                for label, value in (("场景", context), ("问题", problem), ("原因", cause),
-                                     ("正确做法", resolution), ("适用范围", scope)):
-                    update_lesson_field(selected, label, value)
-                if key and row["evidence"]:
-                    update_lesson_field(selected, "依据", row["evidence"])
+                # Match an intact template before interpreting user-supplied headings or
+                # field-like bullets. A lost observation link can then be restored alone.
+                replacements["{{UUID4_HEX}}"] = selected.stable_id
+                requested = render_record_template(template, kind, replacements, False, evidence)
+                requested_body = requested.partition("\n")[2].strip().replace("\r\n", "\n")
+                if requested_body != record_content(selected).replace("\r\n", "\n"):
+                    for label, value in (("场景", context), ("问题", problem), ("原因", cause),
+                                         ("正确做法", resolution), ("适用范围", scope)):
+                        update_lesson_field(selected, label, value)
+                    if evidence:
+                        update_lesson_field(selected, "依据", evidence)
                 if key:
                     row["lesson_id"] = selected.stable_id
                     extra_writes.append((observation_path, json.dumps(observations, ensure_ascii=False)))
@@ -1092,30 +1126,23 @@ def command_add_record(args: argparse.Namespace) -> int:
                 print_record_result(args, selected.stable_id, "lesson", lesson_status(selected),
                                     "updated", changed, "")
                 return 0
-        if any(record.title == title for record in searchable_lesson_records(existing_file)):
+        same_title = [record for record in searchable_lesson_records(existing_file) if record.title == title]
+        if kind == "todo":
+            same_title = [record for record in same_title if record.fields.get("status") not in COMPLETED_TODO_STATUSES]
+        if same_title:
             raise SystemExit(f"{kind} title already exists: {title}")
         # UUID4 is unpredictable; checking active IDs also handles accidental collisions.
         existing_ids = {record.stable_id for record in existing_file.records}
         record_id_value = uuid4().hex
         while record_id_value in existing_ids:
             record_id_value = uuid4().hex
-        replacements = {"{{UUID4_HEX}}": record_id_value, "{{YYYY-MM-DD}}": today}
-        if kind == "todo":
-            replacements.update({"{{任务标题}}": title, "{{要达成的结果及受影响范围。}}": goal,
-                                 "{{计划的必要验证；完成后写入实际结果。}}": verify})
-        else:
-            replacements.update({"{{经验标题}}": title, "{{经验出现的上下文。}}": context,
-                                 "{{需要避免或解决的问题。}}": problem,
-                                 "{{经证实的原因；尚未确认则写“未确认”，不要猜测。}}": cause,
-                                 "{{可直接执行的处理方法。}}": resolution, "{{适用的项目、模块或条件。}}": scope})
-        record = render_record_template(template, kind, replacements, getattr(args, "pinned", False))
+        replacements["{{UUID4_HEX}}"] = record_id_value
+        record = render_record_template(template, kind, replacements, getattr(args, "pinned", False), evidence)
         if getattr(args, "upsert", False) and key:
             # Persist identity with the lesson before linking the observation. This
             # allows a retry after a partial write without guessing from the title.
             marker = record_markers(record, kind)[0]
             record = record[:marker.end("fields")] + f" observation_sig={signature}" + record[marker.end("fields"):]
-        if getattr(args, "upsert", False) and key and row["evidence"]:
-            record += "\n- 依据：" + row["evidence"] + "\n"
         if len(record_markers(record, kind)) != 1:
             raise SystemExit("record content would create additional metadata records")
         # Read without universal-newline conversion; preserve every existing byte.
@@ -1267,8 +1294,12 @@ def update_lesson_field(record: Record, label: str, value: str) -> None:
             old_line = record.raw[field.start():field.end()]
             old_value = re.split(r"[：:]", old_line, maxsplit=1)[1].strip()
             tail = record.raw[field.end():end]
+            if not old_value and newline in value and tail.strip("\r\n") == value:
+                return
             first_content_line = next((line for line in tail.splitlines() if line.strip()), "")
-            if (not old_value and tail.strip()) or re.match(r"^[ \t]+\S", first_content_line):
+            following = record.raw[field.end():]
+            block_follows = following.startswith(newline * 2) and following.strip()
+            if (not old_value and (tail.strip() or block_follows)) or re.match(r"^[ \t]+\S", first_content_line):
                 raise SystemExit(f"multiline {label} has ambiguous boundaries; review and update manually")
             record.raw = record.raw[:field.start()] + f"- {label}：{rendered}" + record.raw[field.end():]
             return
@@ -1325,6 +1356,21 @@ def update_todo_section(record: Record, title: str, value: str) -> None:
     record.raw = record.raw.rstrip("\r\n") + newline * 2 + f"### {title}" + newline * 2 + nested + newline
 
 
+def find_archived_todo(archive_dir: Path, identity: str) -> tuple[Path, str, Record] | None:
+    found = None
+    for path in sorted(archive_dir.glob("todo-*.md")):
+        archive = read_markdown(path)
+        if f"id={identity}" not in archive:
+            continue
+        body = archive_record_contents(archive).get(identity)
+        if body:
+            records = load_record_file(path, "todo", body).records
+            if found is not None or len(records) != 1:
+                raise SystemExit("todo ID is ambiguous across archives")
+            found = (path, archive, records[0])
+    return found
+
+
 def command_finish_todo(args: argparse.Namespace) -> int:
     result = validate_new_record_field(args.result, "result")
     verify = validate_new_record_field(args.verify, "verify") if args.verify is not None else None
@@ -1333,28 +1379,45 @@ def command_finish_todo(args: argparse.Namespace) -> int:
         todo_file = load_record_file(todo_path, "todo")
         matches = [r for r in todo_file.records
                    if (r.stable_id == args.id if args.id else r.title == args.todo)]
-        archived_source = None
-        if args.id and not matches:
-            for path in sorted(archive_dir.glob("todo-*.md")):
-                archive = read_markdown(path)
-                body = archive_record_contents(archive).get(args.id)
-                if body:
-                    matches.extend(load_record_file(path, "todo", body).records)
-                    archived_source = (path, archive)
-        if len(matches) != 1:
+        if len(matches) > 1 or (not matches and not args.id):
             raise SystemExit("todo selector must match exactly one metadata record")
-        record = matches[0]
-        original = record.raw
-        set_todo_status(record, args.status, resolve_today(args.today))
+        archived = find_archived_todo(archive_dir, args.id or matches[0].stable_id)
+        if not matches and not archived:
+            raise SystemExit("todo selector must match exactly one metadata record")
+        record = matches[0] if matches else archived[2]
+        # Blank-line separators can change when another task is appended.
+        source_body = record.raw.strip("\r\n")
+        fingerprint = hashlib.sha256((record.stable_id + "\0" + source_body).encode("utf-8")).hexdigest()
+        finish_source = (record.stable_id, fingerprint)
+        if archived:
+            archived_body = archived[2].raw.strip("\r\n")
+            if matches and record.with_archive_id().render().strip("\r\n") != archived_body:
+                headers = unfenced_matches(archived[1], ARCHIVE_HEADER_PATTERN)
+                if not any(header.group().endswith(f" finish_before={fingerprint} -->") for header in headers):
+                    raise SystemExit("active todo differs from the archived copy and its original source "
+                                     "cannot be verified; both preserved for manual review")
+            # The archive is committed before the active file is trimmed. Its
+            # completion date remains authoritative after a cross-day retry.
+            finished_on = parse_date(archived[2].fields.get("completed_at"))
+            if not finished_on or archived[2].fields.get("status") != args.status:
+                raise SystemExit("archived todo differs from the requested completion; history preserved")
+            record.fields["completed_at"] = finished_on.isoformat()
+            record.fields["status"] = args.status
+        else:
+            set_todo_status(record, args.status, resolve_today(args.today))
         update_todo_section(record, "结果", result)
         if verify is not None:
             update_todo_section(record, "验证", verify)
-        if archived_source is not None:
-            if record.render() != original:
+        if archived:
+            if record.with_archive_id().render().strip("\r\n") != archived_body:
                 raise SystemExit("archived todo differs from the requested completion; history preserved")
-            changed = write_record_change(args, *archived_source)
+            if matches:
+                changed = write_record_change(args, todo_path, render_record_file(todo_file, excluded=matches),
+                                              finish_source=finish_source)
+            else:
+                changed = write_record_change(args, archived[0], archived[1], finish_source=finish_source)
         else:
-            changed = write_record_change(args, todo_file.path, render_record_file(todo_file))
+            changed = write_record_change(args, todo_file.path, render_record_file(todo_file), finish_source=finish_source)
     print_record_result(args, record.stable_id, "todo", args.status, "updated" if changed else "unchanged", changed,
                         f"Finished todo: {record.title} (id={record.stable_id}, status={args.status})")
     return 0

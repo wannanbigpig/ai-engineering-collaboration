@@ -16,14 +16,15 @@ class SyncQueryToolsTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        for name in ('aitasks-maintenance', *sync.CONSUMERS):
+        (self.root / 'LICENSE').write_text('Repository copyright and license notice.\n')
+        for name in ('aitasks-maintenance', *sync.CONSUMERS, 'ci-triage'):
             path = self.root / 'skills' / name / 'SKILL.md'
             path.parent.mkdir(parents=True)
             path.write_text(f'# {name}\n')
         for resource in sync.RESOURCES:
             path = self.root / 'skills/aitasks-maintenance' / resource
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('[]\n' if path.suffix == '.json' else 'print("read only")\n')
+            path.write_text(f'example content for {resource}\n')
         (self.root / 'skills/aitasks-maintenance/scripts/query_aitasks.py').chmod(0o755)
 
     def snapshot(self):
@@ -34,13 +35,23 @@ class SyncQueryToolsTest(unittest.TestCase):
         self.assertTrue(sync.check_query_tools(self.root))
         sync.sync_query_tools(self.root)
         self.assertEqual(sync.check_query_tools(self.root), [])
-        for target, source in sync.query_tool_copies(self.root).items():
+        for target, source in sync.package_resource_copies(self.root).items():
             self.assertEqual(target.read_bytes(), source.read_bytes())
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), stat.S_IMODE(source.stat().st_mode))
         before = self.snapshot()
         self.assertEqual(sync.check_query_tools(self.root), [])
         sync.sync_query_tools(self.root)
         self.assertEqual(self.snapshot(), before)
+
+    def test_every_package_tracks_the_root_license(self):
+        sync.sync_query_tools(self.root)
+        packages = list((self.root / 'skills').iterdir())
+        updated = 'Updated repository license notice.\n'
+        (self.root / 'LICENSE').write_text(updated)
+        self.assertEqual(len(sync.check_query_tools(self.root)), len(packages))
+        sync.sync_query_tools(self.root)
+        for package in packages:
+            self.assertEqual((package / 'LICENSE').read_text(), updated)
 
     def test_source_and_generated_drift_are_detected_and_rebuilt(self):
         sync.sync_query_tools(self.root)

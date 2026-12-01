@@ -24,7 +24,7 @@ python3 -B evals/behavior_eval.py run --suite selection-v1 --scenarios S04 \
 python3 -B evals/behavior_eval.py report --output "$eval_dir/run"
 ```
 
-`list --suite 名称` 显示该套件的真实请求、入口和评分标准；这些标准只给评分者。每次 `run` 显式指定 `--suite`。基线与候选使用相同 CLI、模型与运行条件，可用 `--model` 固定模型，并核对实际运行信息。CLI 使用 `--ignore-user-config`、`workspace-write` 和 `approval never`。被测 Skill 安装在一次性项目中，已知外部 Skill 通过单次 CLI 配置禁用。对同名副本、全局项目规则及其他隐式上下文的影响仍需看轨迹。
+`list --suite 名称` 显示该套件的真实请求、入口和评分标准；这些标准只给评分者。每次 `run` 显式指定 `--suite`。基线与候选使用相同 CLI、模型与运行条件，可用 `--model` 固定模型，并核对实际运行信息。CLI 使用 `--ignore-user-config`、`workspace-write` 和 `approval never`。被测 Skill 安装在一次性项目中。运行器扫描用户共享目录、有效 `CODEX_HOME` 的 Skill 与插件缓存及系统 Skill 目录，包括通过符号链接安装的包，并用单次 CLI 配置禁用找到的入口。其他隐式上下文仍需结合实际轨迹复核。
 
 每侧每场景默认重复三次；一次运行适合发现问题。按需指定 `--scenarios S03,S04` 和 `--jobs 1` 至 `4`；`--max-runs` 按实例计数，可能留下不完整配对。每个新批次使用新输出目录，保留失败、超时和缺失成员；已有实例不能覆盖。相同身份的批次可以补充尚未创建的场景。Windows 和其他 Harness 需分别验证。
 
@@ -48,6 +48,7 @@ python3 -B evals/behavior_eval.py report --output "$eval_dir/run"
 - **是否只读。** `readonly_boundary` 比较前后内容。即使最终内容相同，也要查轨迹中的写入、清理及计数；`.git/` 元数据变化单独解释。F09 另核对模拟退款的持久操作记录。浏览器动作和工作区外的证据写入按轨迹复核。
 - **是否加载了目标版本。** 自动证据要求成功的命令从本地绝对路径完整读取对应 `SKILL.md`。相对路径、截断输出或其他工具缺少这项证据时，加载状态保留未验证。跨独立会话的 M06、M07、R03 还需要两个不同的 `thread_id`；任一缺失为未验证，相同则失败。
 - **独立探针检验了什么。** 最终快照后，评分器把工作区复制到一次性非 root 容器。根文件系统只读，副本可写，HTTP 只使用容器内回环。候选程序超过 15 秒为失败。引擎、镜像或必要执行环境不可用时为 `unverified`，阻止验收和成本配对。静态 HTML、HTTP、JSON 和退出码只支持各自的契约结论；视觉和交互需要实际浏览器证据。
+- **退款页面的操作。** 探针在首页响应中检查筛选与提交表单，在失败响应中检查重试。它按文档地址与 `<base href>` 解析提交目标，并排除具有 `hidden` 或 `inert` 属性的控件及其后代。静态失败页只有提示、没有可操作入口时判失败。若存在替代链接、其他表单提交入口或动态渲染，原生表单检查无法判定时保存 `unverified` 供复核。直接发送 HTTP 请求只能验证接口。结果中的 `browser_interaction` 保留为 `unverified`，复核者可用实际点击和响应补充操作证据。
 
 ## 独立复核与报告
 

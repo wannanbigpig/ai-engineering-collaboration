@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -263,6 +264,94 @@ class MaintainAitasksTest(unittest.TestCase):
         self.assertFalse(json.loads(replay.stdout)["changed"])
         self.assertNotEqual(self.run_script("finish-todo", "--id", identity, "--result", "Different").returncode, 0)
         self.assertEqual(archive.read_bytes(), archive_body)
+
+    def test_completion_recovers_partial_archive_on_a_later_day(self) -> None:
+        todo = self.aitasks / "todo.md"
+        todo.write_text("<!-- aitasks:todo id=first created_at=2026-09-01 status=active completed_at=- -->\n"
+                        "## First\n\n### 目标与范围\n\nKeep this goal\n\n### 验证\n\nPlanned check\n\n"
+                        "### 结果\n\nPending work\n\n"
+                        + "".join(f"<!-- aitasks:todo id=t{i} created_at=2026-09-15 status=completed "
+                                  f"completed_at=2026-09-15 -->\n## Done {i}\n\n" for i in range(19)))
+        args = ("finish-todo", "--id", "first", "--result", "Done", "--verify", "Passed", "--json")
+        write = maintenance.atomic_write
+
+        def fail_trim(path, content):
+            if path == todo.resolve():
+                raise OSError("simulated active file write failure")
+            write(path, content)
+        with patch.object(sys, "argv", [str(SCRIPT), "--project-root", str(self.root),
+                                         "--today", "2026-09-15", *args]), \
+                patch.object(maintenance, "atomic_write", fail_trim), \
+                patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+            maintenance.main()
+        archive = self.aitasks / "archive/todo-2026-09-15.md"
+        archived = archive.read_bytes()
+        self.assertIn(b"completed_at=2026-09-15", archived)
+        before = todo.read_bytes()
+        for old_value in (b"Planned check", b"Pending work"):
+            with self.subTest(edited=old_value):
+                edited = before.replace(old_value, b"Manually verified after interruption")
+                todo.write_bytes(edited)
+                retry = self.run_script("--today", "2026-09-16", *args)
+                self.assertNotEqual(retry.returncode, 0, retry.stdout)
+                self.assertEqual((archive.read_bytes(), todo.read_bytes()), (archived, edited))
+        todo.write_bytes(before)
+        conflict = self.run_script("--today", "2026-09-16", *args, "--result", "Different")
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertEqual((archive.read_bytes(), todo.read_bytes()), (archived, before))
+        todo.write_bytes(before.replace(b"Pending work\n\n", b"Pending work\n\n\n"))
+        recovered = self.run_script("--today", "2026-09-16", *args)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertTrue(json.loads(recovered.stdout)["changed"])
+        self.assertNotIn(b"id=first ", todo.read_bytes())
+        self.assertEqual(archive.read_bytes(), archived)
+        self.assertEqual(len(maintenance.load_record_file(todo, "todo").records), 19)
+        cleanup = self.run_script("--today", "2026-10-20", "cleanup", "--apply")
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+
+    def test_legacy_partial_archives_only_trim_exact_copies(self) -> None:
+        todo = self.aitasks / "todo.md"
+        archive = self.aitasks / "archive/todo-2026-09-15.md"
+        archive.parent.mkdir()
+        header = "<!-- archived_at=2026-09-15 source=todo.md -->\n\n"
+        done = ("<!-- aitasks:todo id=first created_at=2026-09-01 status=completed completed_at=2026-09-15 -->\n"
+                "## Task\n\n### 结果\n\nDone\n")
+        archive.write_text(header + done)
+        edited = done.replace("Done", "Manually checked")
+        todo.write_text(edited)
+        args = ("--today", "2026-09-16", "finish-todo", "--id", "first", "--result", "Done")
+        self.assertNotEqual(self.run_script(*args).returncode, 0)
+        self.assertEqual(todo.read_text(), edited)
+        self.assertEqual(archive.read_text(), header + done)
+        cleanup = self.run_script("--today", "2026-10-20", "cleanup", "--apply", "--force")
+        self.assertNotEqual(cleanup.returncode, 0)
+        self.assertEqual((todo.read_text(), archive.read_text()), (edited, header + done))
+        todo.write_text(done)
+        recovered = self.run_script(*args)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertNotIn("id=first", todo.read_text())
+        self.assertEqual(archive.read_text(), header + done)
+
+    def test_finish_title_state_failure_reports_original_id_after_title_reuse(self) -> None:
+        args = ("add-todo", "--title", "Review", "--goal", "Inspect", "--verify", "Planned", "--json")
+        identity = json.loads(self.run_script(*args).stdout)["id"]
+        write = maintenance.atomic_write
+        def fail_state(path, content):
+            if path.name == ".maintenance.json":
+                raise OSError("simulated state write failure")
+            write(path, content)
+        finish = ("--result", "Done", "--todo-count-trigger", "1", "--json")
+        with patch.object(sys, "argv", [str(SCRIPT), "--project-root", str(self.root), "--today", "2026-09-15",
+                                        "finish-todo", "--todo", "Review", *finish]), \
+                patch.object(maintenance, "atomic_write", fail_state), \
+                patch.object(sys, "stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit):
+            maintenance.main()
+        self.assertIn(f"finish-todo --id {identity}", stderr.getvalue())
+        second = json.loads(self.run_script(*args).stdout)["id"]
+        retry = self.run_script("--today", "2026-09-16", "finish-todo", "--id", identity, *finish)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        listed = json.loads(self.run_script("list-todos", "--status", "active", "--json").stdout)["todos"]
+        self.assertEqual([row["id"] for row in listed], [second])
 
     def test_find_lessons_ignores_metadata_when_deciding_archive_fallback(self) -> None:
         self.lessons.write_text(MARKER + "## Export totals\nCalculate totals.")
@@ -708,6 +797,7 @@ class MaintainAitasksTest(unittest.TestCase):
         self.assertEqual(lesson_records[0].fields["use_count"], "0")
         self.assertEqual(lesson_records[0].fields["last_used_at"], "-")
         self.assertEqual(lesson_records[0].fields["pinned"], "false")
+        self.assertEqual(lesson_records[0].fields.get("status"), "active")
         self.assertIn("未确认", lesson_records[0].raw)
 
     def test_add_rejects_duplicate_titles_invalid_content_and_missing_directory(self) -> None:
@@ -735,6 +825,21 @@ class MaintainAitasksTest(unittest.TestCase):
         missing = self.run_script("add-todo", "--title", "Task", "--goal", "goal", "--verify", "verify")
         self.assertNotEqual(missing.returncode, 0)
         self.assertFalse(self.aitasks.exists())
+
+    def test_completed_or_cancelled_title_can_start_an_independent_todo(self) -> None:
+        args = ("add-todo", "--title", "Review", "--goal", "Inspect", "--verify", "Run", "--json")
+        first = json.loads(self.run_script(*args).stdout)["id"]
+        ids = [first]
+        for status in ("completed", "cancelled"):
+            finished = self.run_script("finish-todo", "--id", ids[-1], "--result", "Done", "--status", status)
+            self.assertEqual(finished.returncode, 0, finished.stderr)
+            new = self.run_script(*args)
+            self.assertEqual(new.returncode, 0, new.stderr)
+            ids.append(json.loads(new.stdout)["id"])
+        self.assertEqual(len(set(ids)), 3)
+        self.assertNotEqual(self.run_script(*args).returncode, 0)
+        listed = json.loads(self.run_script("list-todos", "--query", "Review", "--json").stdout)
+        self.assertEqual([row["id"] for row in listed["todos"]], [ids[-1]])
 
     def test_concurrent_adds_are_serialized_and_duplicate_title_is_rejected(self) -> None:
         def add(title: str) -> subprocess.CompletedProcess[str]:

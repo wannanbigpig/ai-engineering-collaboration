@@ -119,12 +119,17 @@ class RepositoryValidationTest(unittest.TestCase):
     def test_repository_validation_rejects_drift_in_generated_query_tools(self):
         owner = self.root / 'skills/aitasks-maintenance'
         consumer = self.root / 'skills/code-review'
+        license_text = 'Fixture copyright and license notice.\n'
+        (self.root / 'LICENSE').write_text(license_text)
+        (self.skill / 'LICENSE').write_text(license_text)
         for path in (owner, consumer):
             path.mkdir()
+            (path / 'LICENSE').write_text(license_text)
             (path / 'SKILL.md').write_text(
                 f'---\nname: {path.name}\ndescription: Query example.\nmetadata:\n  version: 1.2.3\n---\n')
         for relative, body in (('scripts/query_aitasks.py', 'print("query")\n'),
-                               ('assets/search-aliases.json', '[]\n')):
+                               ('assets/search-aliases.json', '[]\n'),
+                               ('references/query-fallback.md', '# Fallback\n')):
             for path in (owner / relative, consumer / relative):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(body)
@@ -203,6 +208,22 @@ class RepositoryValidationTest(unittest.TestCase):
         entry = self.skill / "SKILL.md"
         entry.write_bytes(entry.read_bytes().replace(b"\n", b"\r\n"))
         self.assertEqual(self.validation_errors(), errors)
+
+    def test_commit_range_detects_whitespace_on_a_clean_checkout(self):
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                                   *args], cwd=self.root, check=True, text=True, capture_output=True).stdout.strip()
+
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        self.write_skill(body="Line with trailing whitespace. ")
+        git("commit", "-qam", "introduce whitespace")
+        self.assertEqual(git("status", "--porcelain"), "")
+        self.assertEqual(self.validate_example_repository("--offline"), 0)
+        self.assertNotEqual(self.validate_example_repository("--offline", "--diff-base", base), 0)
+        self.assertEqual(self.validate_example_repository("--offline", "--diff-base", "HEAD"), 0)
 
     def test_staged_whitespace_is_not_masked_by_clean_worktree(self):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)

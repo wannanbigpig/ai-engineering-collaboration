@@ -1,11 +1,11 @@
 # CI provider 操作参考
 
-provider 特定的日志获取、重跑与操作方式在此维护；通用定位流程见本 Skill 的 `SKILL.md`。仅保留与归因有关且可获得的 provider、runner 与配置信息。重跑命令供已授权的验证使用；先核对 job 是否包含部署或其他外部写入，不因参考表列出命令而执行。
+先定位失败步骤。若原因依赖更早的安装、缓存或环境配置，再取该 job 的完整日志。重跑前核对授权覆盖的作业范围。GitHub Actions 还会重跑依赖所选 job 的后续作业，尤其要检查其中的部署和其他外部写入。
 
-| provider | 获取完整失败日志 | 重跑 |
+| provider | 读取日志 | 重跑范围 |
 |---|---|---|
-| GitHub Actions | job 完整日志（网页）或 `gh run view <run-id> --log-failed` | `gh run rerun <run-id>` |
+| GitHub Actions | `gh run view <run-id> --log-failed` 查看失败步骤，`gh run view --job <job-id> --log` 或网页查看指定 job 的完整日志 | 指定 job 用 `gh run rerun --job <job-id>`，选择所有失败 job 用 `gh run rerun <run-id> --failed`。仅需整次重跑且已获相应授权时使用 `gh run rerun <run-id>`。 |
 | GitLab CI | job 完整日志（网页或 pipeline API） | 网页重试 job |
 | Jenkins | Console Output 完整日志 | 网页重跑 build |
 
-> `gh` CLI 仅在环境可用时使用；能力不可用时采用网页或 API 等价操作。
+可用 `gh run view <run-id> --json jobs --jq '.jobs[] | {name, databaseId}'` 查找作为 `<job-id>` 的 `databaseId`。`gh` 不可用时采用网页或 API 等价操作。[日志选项](https://cli.github.com/manual/gh_run_view) · [重跑选项](https://cli.github.com/manual/gh_run_rerun)

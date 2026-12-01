@@ -351,7 +351,8 @@ def query_concepts(project_root: Path, terms: list[str]) -> list[tuple[str, ...]
     return concepts
 
 
-def ranked_records(record_file: RecordFile, concepts: list[tuple[str, ...]], kind: str) -> list[tuple]:
+def ranked_records(record_file: RecordFile, concepts: list[tuple[str, ...]], kind: str,
+                   exact_title: str = "") -> list[tuple]:
     records = searchable_lesson_records(record_file) if kind == "lesson" else record_file.records
     found = []
     for record in records:
@@ -361,7 +362,7 @@ def ranked_records(record_file: RecordFile, concepts: list[tuple[str, ...]], kin
         hits = sum(any(term in content for term in concept) for concept in concepts)
         title_hits = sum(any(term in title for term in concept) for concept in concepts)
         if hits or not concepts:
-            score = (-hits, -title_hits, record.fields.get("pinned", "false").lower() != "true")
+            score = (-hits, -title_hits, title != exact_title, record.fields.get("pinned", "false").lower() != "true")
             found.append((score, record_file, record))
     return sorted(found, key=lambda item: item[0])
 
@@ -417,13 +418,14 @@ def command_context(args: argparse.Namespace) -> int:
     lesson_path, todo_path, _, archive_dir = project_files(args.project_root)
     lesson_file, todo_file = load_record_file(lesson_path, "lesson"), load_record_file(todo_path, "todo")
     sources = [lesson_file, todo_file]
-    lessons = ranked_records(lesson_file, concepts, "lesson")
-    searched_archive = not lessons or -lessons[0][0][0] < len(concepts) or lessons[0][0][1] == 0
+    exact_title = args.query.strip().casefold()
+    lessons = ranked_records(lesson_file, concepts, "lesson", exact_title)
+    searched_archive = not lessons or lessons[0][2].title.casefold() != exact_title
     if searched_archive:
         for path in sorted(archive_dir.glob("lessons-*.md")):
             source = load_record_file(path, "lesson")
             sources.append(source)
-            lessons.extend(ranked_records(source, concepts, "lesson"))
+            lessons.extend(ranked_records(source, concepts, "lesson", exact_title))
         lessons.sort(key=lambda item: item[0])
     todos = [item for item in ranked_records(todo_file, concepts, "todo")
              if item[2].fields.get("status") == "active"]

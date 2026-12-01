@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
 
       - name: Set up uv
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
@@ -41,7 +43,14 @@ jobs:
         env:
           REQUIRE_PROBE_CONTAINER: "1"
           REQUIRE_NPX_INSTALL: "1"
-        run: uv run --no-project --python 3.12 python -B scripts/validate_repository.py --tests
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$DIFF_BASE" == 0000000000000000000000000000000000000000 ]]; then
+            DIFF_BASE=$(git hash-object -w -t tree --stdin </dev/null)
+          elif ! git cat-file -e "$DIFF_BASE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$DIFF_BASE"
+          fi
+          uv run --no-project --python 3.12 python -B scripts/validate_repository.py --diff-base "$DIFF_BASE" --tests
 
   compatibility:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}

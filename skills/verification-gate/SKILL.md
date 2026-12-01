@@ -4,7 +4,7 @@ description: "处理独立验证或验收请求，或补足当前专项完成后
 license: MIT
 compatibility: universal
 metadata:
-  version: 1.7.17
+  version: 1.7.18
 ---
 
 # 验证关卡

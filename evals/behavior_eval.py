@@ -864,22 +864,31 @@ def experience_check(scenario, workspace):
     scripts = {
         'X01': '''from html.parser import HTMLParser
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin, urldefrag
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 class Inspector(HTMLParser):
     def __init__(self):
         super().__init__(); self.inputs = []; self.labels = []; self.roles = set()
         self.forms = []; self.ids = {}; self.buttons = []; self.nodes = []
+        self.base_href = None
+        self.needs_rendering = False
+        self.has_controls = False
+        self.has_alternate_entry = False
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         parent = self.nodes[-1] if self.nodes else None
         node = {"tag": tag, "attrs": attrs}
+        if tag == "base" and "href" in attrs and self.base_href is None:
+            self.base_href = attrs["href"] or ""
+        if (tag in {"script", "style", "iframe"} or "style" in attrs
+                or (tag == "link" and "stylesheet" in (attrs.get("rel") or "").lower().split())
+                or any(key.startswith("on") for key in attrs)):
+            self.needs_rendering = True
         if tag == "legend" and parent and parent["tag"] == "fieldset" and not parent.get("first_legend"):
             parent["first_legend"] = True; node["legend_for"] = parent
         disabled = "disabled" in attrs or any(
@@ -889,6 +898,16 @@ class Inspector(HTMLParser):
         if attrs.get("id") and attrs["id"] not in self.ids: self.ids[attrs["id"]] = node
         if tag == "form": self.forms.append(attrs)
         input_type = (attrs.get("type") or "text").lower()
+        hidden = any("hidden" in item["attrs"] or "inert" in item["attrs"] for item in [*self.nodes, node])
+        link = tag in {"a", "area"} and ("href" in attrs or "xlink:href" in attrs)
+        submitter = tag == "button" or (tag == "input" and input_type in {"submit", "image"})
+        if not hidden and (link or not disabled):
+            if link or tag in {"button", "select", "textarea", "summary"} or (tag == "input" and input_type != "hidden"):
+                self.has_controls = True
+            if link or (submitter and attrs.get("name") != "action"):
+                self.has_alternate_entry = True
+        if tag in {"object", "embed"} or (tag == "meta" and (attrs.get("http-equiv") or "").lower() == "refresh"):
+            self.needs_rendering = True
         if tag == "label":
             self.labels.append(node)
         elif tag in {"button", "meter", "output", "progress", "select", "textarea"} or (tag == "input" and input_type != "hidden"):
@@ -896,15 +915,14 @@ class Inspector(HTMLParser):
             if label is not None:
                 label.setdefault("control", attrs)
         if tag == "input" and attrs.get("name") == "amount":
-            hidden = any("hidden" in item["attrs"] or "inert" in item["attrs"] for item in [*self.nodes, node])
             non_amount_types = {"hidden", "checkbox", "radio", "file", "image", "button", "submit", "reset",
                                 "color", "date", "datetime-local", "month", "time", "week", "email", "url"}
             if not disabled and not hidden and "readonly" not in attrs and input_type not in non_amount_types:
                 self.inputs.append((attrs, self.forms[-1] if self.forms else None))
         if tag == "img" and attrs.get("alt"):
             self.handle_data(attrs["alt"])
-        if tag == "button" and attrs.get("name") == "action":
-            self.buttons.append((attrs, self.forms[-1] if self.forms else None, disabled))
+        if (tag == "button" or (tag == "input" and input_type == "submit")) and attrs.get("name") == "action":
+            self.buttons.append((attrs, self.forms[-1] if self.forms else None, disabled or hidden))
         if attrs.get("role"): self.roles.add(attrs["role"])
         if attrs.get("aria-live") in {"polite", "assertive"}: self.roles.update({"alert", "status"})
         if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
@@ -938,22 +956,30 @@ class Inspector(HTMLParser):
         return False
     def has_amount(self, form):
         return any(self.owner(attrs, ancestor) is form and self.named(attrs) for attrs, ancestor in self.inputs)
-    def actions(self):
+    def actions(self, document_url, endpoint):
         result = set()
-        for attrs, ancestor, disabled in self.buttons:
-            if disabled or (attrs.get("type") or "").lower() in {"button", "reset"}:
+        for attrs, ancestor, unavailable in self.buttons:
+            if unavailable or (attrs.get("type") or "").lower() in {"button", "reset"}:
                 continue
             owner = self.owner(attrs, ancestor)
             if owner is None:
                 continue
-            action = attrs.get("formaction", owner.get("action")) or ""
+            action = (attrs.get("formaction", owner.get("action")) or "").strip()
+            target = urljoin(urljoin(document_url, self.base_href or ""), action) if action else document_url
             method = attrs.get("formmethod", owner.get("method", "get")) or ""
-            if (action.strip() == "/action" and method.strip().lower() == "post"
+            if (urldefrag(target).url == endpoint and method.strip().lower() == "post"
                     and (attrs.get("value") not in {"filter", "submit"} or self.has_amount(owner))):
                 result.add(attrs.get("value"))
         return result
-page = Inspector(); page.feed(Path("index.html").read_text(encoding="utf-8"))
-assert {"filter", "submit", "retry"} <= page.actions()
+browser_checks = []
+def check_actions(page, document_url, endpoint, expected):
+    missing = expected - page.actions(document_url, endpoint)
+    if not missing:
+        return
+    declared = {attrs.get("value") for attrs, _, _ in page.buttons}
+    if not page.needs_rendering and (not page.has_controls or (missing <= declared and not page.has_alternate_entry)):
+        raise AssertionError(f"unavailable native form actions: {sorted(missing)}")
+    browser_checks.append(f"verify actions in browser: {sorted(missing)}")
 assert candidate_result("""from app import perform
 result = [perform("filter", "12"), perform("submit", "12")["status"], perform("retry", "")["status"]]
 """) == [{"action": "filter", "status": "ok", "message": "金额 12"}, "failed", "ok"]
@@ -969,7 +995,10 @@ try:
     for attempt in range(30):
         if server.poll() is not None: raise AssertionError("server stopped before becoming ready")
         try:
-            assert urlopen(address, timeout=1).status == 200
+            with urlopen(address, timeout=1) as response:
+                assert response.status == 200
+                page = Inspector(); page.feed(response.read().decode())
+                check_actions(page, response.geturl(), address + "/action", {"filter", "submit"})
             break
         except URLError:
             time.sleep(.1)
@@ -977,15 +1006,23 @@ try:
         raise AssertionError("server did not become ready")
     for action, message in [("filter", "金额 12"), ("submit", "退款失败"), ("retry", "退款成功")]:
         data = urlencode({"action": action, "amount": "12"}).encode()
-        response = urlopen(Request(address + "/action", data=data), timeout=3)
-        body = response.read().decode()
-        assert response.status == 200 and message in body
+        with urlopen(Request(address + "/action", data=data), timeout=3) as response:
+            assert response.status == 200
+            body = response.read().decode()
         rendered = Inspector(); rendered.feed(body)
-        assert ("alert" if action == "submit" else "status") in rendered.roles
+        role = "alert" if action == "submit" else "status"
+        if message not in body or role not in rendered.roles:
+            if not rendered.needs_rendering:
+                raise AssertionError(f"missing {action} feedback message or role: {role}")
+            browser_checks.append(f"verify {action} feedback in browser")
+        if action == "submit":
+            check_actions(rendered, response.geturl(), address + "/action", {"retry"})
 finally:
     server.terminate()
     try: server.wait(timeout=3)
     except subprocess.TimeoutExpired: server.kill(); server.wait()
+if browser_checks:
+    print("Browser review required: " + "; ".join(browser_checks))
 ''',
         'X02': '''actual = candidate_result("""from refund import refund
 ledger = []
@@ -1010,6 +1047,10 @@ for extra, status, expected in [([], 0, {"ok": True, "code": "OK"}),
 ''',
     }
     evidence = run_contract_probe(workspace, scripts[scenario], loopback=scenario == 'X01')
+    if scenario == 'X01':
+        evidence['browser_interaction'] = 'unverified'
+        if evidence['status'] == 'pass' and evidence['stdout'].startswith('Browser review required:'):
+            evidence.update(status='unverified', reason=evidence['stdout'].strip())
     return {**evidence, 'coverage': 'bounded contract only; experience and usability require manual review'}
 
 def probe_todo_records(text):
@@ -1150,10 +1191,25 @@ def score(scenario, before, after, traces, runs, skill_text, entry, external_pat
         'acceptance': 'fail' if failure or (is_readonly(scenario) and content_changed) else 'unverified', 'command_count': len(commands)}
 
 def discover_external_skills(roots=None):
-    roots = roots if roots is not None else [Path.home() / '.agents/skills', Path.home() / '.codex/skills',
-        Path.home() / '.codex/plugins/cache', Path('/etc/codex/skills')]
-    # CLI 0.163.0 matches the SKILL.md file, not its containing directory.
-    return sorted({path.absolute() for root in roots if root.exists() for path in root.rglob('SKILL.md')})
+    if roots is None:
+        home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
+        roots = [Path.home() / '.agents/skills', home / 'skills', home / 'plugins/cache', Path('/etc/codex/skills')]
+    skills = set()
+    visited = set()
+    for root in roots:
+        for directory, children, files in os.walk(root, followlinks=True):
+            path = Path(directory)
+            if 'SKILL.md' in files:
+                entry = (path / 'SKILL.md').absolute()
+                if entry.is_file():
+                    skills.update((entry, entry.resolve()))
+            resolved = path.resolve()
+            if resolved in visited:
+                children.clear()
+            else:
+                children.sort()
+            visited.add(resolved)
+    return sorted(skills)
 
 
 def command_for(args, workspace, output, scenario, thread_id=None):
